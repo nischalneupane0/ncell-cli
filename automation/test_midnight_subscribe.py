@@ -106,6 +106,20 @@ class MidnightSubscribeTests(unittest.TestCase):
             )
         )
 
+    def test_cooldown_retry_delay_avoids_bil2006_spam(self):
+        self.assertEqual(
+            ms.parse_response_code(
+                '{"responseHeader":{"responseCode":"08","responseDescDisplay":"bil2006"}}'
+            ),
+            "BIL2006",
+        )
+        self.assertEqual(ms.parse_response_code("not json"), "")
+        self.assertEqual(ms.compute_retry_delay("HTTP500", 2.5, 65.0, 0), 2.5)
+        self.assertEqual(ms.compute_retry_delay("PSU2003", 2.5, 65.0, 1), 65.0)
+        self.assertEqual(ms.compute_retry_delay("BIL2006", 2.5, 65.0, 2), 80.0)
+        self.assertEqual(ms.compute_retry_delay("BIL2006", 2.5, 65.0, 3), 95.0)
+        self.assertEqual(ms.compute_retry_delay("BIL2006", 2.5, 65.0, 10), 120.0)
+
     def test_setup_number_normalization_and_session_builder(self):
         self.assertEqual(setup_mod.normalize_number("+977 980-000-0001"), "9800000001")
         self.assertEqual(setup_mod.normalize_number("9812345678"), "9812345678")

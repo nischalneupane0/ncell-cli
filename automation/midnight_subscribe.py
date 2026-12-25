@@ -50,6 +50,10 @@ MAX_WAIT_SECS = 900.0
 DEFAULT_MAX_LATE_SECS = 120.0
 DEFAULT_MAX_RETRIES = 10
 DEFAULT_RETRY_DELAY_SECS = 2.5
+DEFAULT_COOLDOWN_RETRY_DELAY_SECS = 65.0
+DEFAULT_MAX_COOLDOWN_DELAY_SECS = 120.0
+DEFAULT_MAX_RETRY_WINDOW_SECS = 480.0
+COOLDOWN_RESPONSE_CODES = frozenset({"BIL2006", "PSU2003"})
 
 
 def fmt_npt(epoch: float) -> str:
@@ -328,9 +332,13 @@ def refresh_ncell_session(session: dict) -> dict:
     code = str(hdr.get("responseCode", ""))
     desc_disp = str(hdr.get("responseDescDisplay", ""))
     if not (200 <= status < 300) or code != "200":
-        raise RuntimeError(
-            f"Token refresh rejected: HTTP {status} code={code} detail={desc_disp}"
-        )
+        msg = f"Token refresh rejected: HTTP {status} code={code} detail={desc_disp}"
+        if desc_disp == "LGN2004":
+            msg += (
+                ". Saved refresh token is expired or invalidated; "
+                "re-run `python automation/setup.py` to update NCELL_SESSION."
+            )
+        raise RuntimeError(msg)
 
     auth_resp = parsed.get("userAuthResponse") or parsed.get("validateOTPResponse") or {}
     new_access = (auth_resp.get("accessToken") or "").strip()
@@ -437,6 +445,28 @@ def sleep_until(target_ts: float) -> None:
         time.sleep(remaining if remaining <= 0.04 else min(remaining - 0.015, 1.0))
 
 
+def parse_response_code(raw_body: str) -> str:
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        return ""
+    hdr = parsed.get("responseHeader") or {}
+    return str(hdr.get("responseDescDisplay") or "").strip().upper()
+
+
+def compute_retry_delay(
+    resp_code: str,
+    base_retry_delay: float,
+    cooldown_retry_delay: float,
+    consecutive_cooldowns: int,
+    max_cooldown_delay: float = DEFAULT_MAX_COOLDOWN_DELAY_SECS,
+) -> float:
+    if resp_code.upper() in COOLDOWN_RESPONSE_CODES:
+        step = max(0, consecutive_cooldowns - 1) * 15.0
+        return min(cooldown_retry_delay + step, max_cooldown_delay)
+    return base_retry_delay
+
+
 def is_subscribe_success(status: int, raw_body: str) -> bool:
     if not (200 <= status < 300):
         return False
@@ -490,6 +520,20 @@ def main() -> int:
     max_retries = max(0, int(os.environ.get("NCELL_MAX_RETRIES", str(DEFAULT_MAX_RETRIES))))
     retry_delay = max(
         1.0, float(os.environ.get("NCELL_RETRY_DELAY_SECS", str(DEFAULT_RETRY_DELAY_SECS)))
+    )
+    cooldown_retry_delay = max(
+        retry_delay,
+        float(
+            os.environ.get(
+                "NCELL_COOLDOWN_RETRY_DELAY_SECS", str(DEFAULT_COOLDOWN_RETRY_DELAY_SECS)
+            )
+        ),
+    )
+    max_retry_window = max(
+        retry_delay,
+        float(
+            os.environ.get("NCELL_MAX_RETRY_WINDOW_SECS", str(DEFAULT_MAX_RETRY_WINDOW_SECS))
+        ),
     )
 
     now_ts = time.time()
@@ -582,6 +626,8 @@ def main() -> int:
             return 0
 
         total_attempts = 1 + max_retries
+        consecutive_cooldowns = 0
+        retry_deadline: float | None = None
         for attempt in range(1, total_attempts + 1):
             attempt_body, attempt_headers = (
                 (body, headers)
@@ -589,6 +635,8 @@ def main() -> int:
                 else build_subscribe_payload(acc, datetime.now(NPT))
             )
             sent_wall = time.time()
+            if retry_deadline is None:
+                retry_deadline = sent_wall + max_retry_window
             t_send = time.monotonic()
             retried_socket = False
             try:
@@ -634,11 +682,37 @@ def main() -> int:
             if is_subscribe_success(status, resp_body):
                 return 0
 
+            resp_code = parse_response_code(resp_body)
+            if resp_code in COOLDOWN_RESPONSE_CODES:
+                consecutive_cooldowns += 1
+            else:
+                consecutive_cooldowns = 0
+
+            delay = compute_retry_delay(
+                resp_code,
+                base_retry_delay=retry_delay,
+                cooldown_retry_delay=cooldown_retry_delay,
+                consecutive_cooldowns=consecutive_cooldowns,
+            )
+
             if attempt >= total_attempts:
                 log(f"Subscription did not succeed after {total_attempts} attempts.")
                 return 1
 
-            next_try_at = time.time() + retry_delay
+            now_after = time.time()
+            next_try_at = now_after + delay
+            if retry_deadline is not None and next_try_at > retry_deadline:
+                log(
+                    f"Stopping retries: next attempt (in {delay:.1f}s for {resp_code or 'error'}) "
+                    f"would exceed max_retry_window={max_retry_window:.0f}s."
+                )
+                return 1
+
+            if resp_code in COOLDOWN_RESPONSE_CODES:
+                log(
+                    f"Received {resp_code}; waiting {delay:.1f}s quiet cooldown before "
+                    f"retry {attempt + 1}/{total_attempts} (avoids triggering BIL2006 dedup lock)."
+                )
             if status == 401:
                 try:
                     session = refresh_ncell_session(session)
